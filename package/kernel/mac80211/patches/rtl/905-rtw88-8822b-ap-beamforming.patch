@@ -1,0 +1,784 @@
+Transmit beamforming to one VHT client on the RTL8822BE in AP mode.
+
+--- a/drivers/net/wireless/realtek/rtw88/Makefile
++++ b/drivers/net/wireless/realtek/rtw88/Makefile
+@@ -15,6 +15,7 @@
+ 	   ps.o \
+ 	   sec.o \
+ 	   bf.o \
++	   txbf.o \
+ 	   sar.o \
+ 	   regd.o
+ 
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -630,6 +630,9 @@
+ 	u8 hw_ssn_sel;
+ 	bool nav_use_hdr;
+ 	bool bt_null;
++	bool ndpa;
++	u8 g_id;
++	u16 p_aid;
+ };
+ 
+ struct rtw_rx_pkt_stat {
+@@ -813,6 +816,29 @@
+ 	u8 bfer_su_cnt;
+ 	DECLARE_BITMAP(bfer_su_reg_maping, 2);
+ 	u8 cur_csi_rpt_rate;
++};
++
++/* we are the beamformer for one client, see txbf.c */
++struct rtw_txbf {
++	struct delayed_work sound_work;
++	struct work_struct report_work;
++	struct rtw_sta_info *si;
++	u8 addr[ETH_ALEN];
++	u8 block_addr[ETH_ALEN];
++	unsigned int block;
++	unsigned int tx_pkts;
++	unsigned int miss;
++	u32 map1;
++	u32 map2;
++	u16 p_aid;
++	u16 ctl;
++	u16 report_ctl;
++	u8 token;
++	bool capable;
++	bool rf_ready;
++	bool sounding;
++	bool report;
++	bool steering;
+ };
+ 
+ struct rtw_vif {
+@@ -2066,6 +2092,7 @@
+ 	struct rtw_traffic_stats stats;
+ 	struct rtw_regd regd;
+ 	struct rtw_bf_info bf_info;
++	struct rtw_txbf txbf;
+ 
+ 	struct rtw_dm_info dm_info;
+ 	struct rtw_coex coex;
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -17,6 +17,7 @@
+ #include "tx.h"
+ #include "debug.h"
+ #include "bf.h"
++#include "txbf.h"
+ #include "sar.h"
+ #include "sdio.h"
+ #include "led.h"
+@@ -278,6 +279,7 @@
+ 	rtw_coex_active_query_bt_info(rtwdev);
+ 
+ 	rtw_phy_dynamic_mechanism(rtwdev);
++	rtw_txbf_watchdog(rtwdev);
+ 
+ 	rtw_hci_dynamic_rx_agg(rtwdev,
+ 			       tx_unicast_mbps >= 1 || rx_unicast_mbps >= 1);
+@@ -385,6 +387,7 @@
+ 	int i;
+ 
+ 	cancel_work_sync(&si->rc_work);
++	rtw_txbf_sta_remove(rtwdev, si, fw_exist);
+ 
+ 	if (vif->type != NL80211_IFTYPE_STATION || sta->tdls)
+ 		rtw_release_macid(rtwdev, si->mac_id);
+@@ -1561,6 +1564,7 @@
+ 	cancel_delayed_work_sync(&coex->wl_connecting_work);
+ 	cancel_delayed_work_sync(&coex->bt_multi_link_remain_work);
+ 	cancel_delayed_work_sync(&coex->wl_ccklock_work);
++	rtw_txbf_stop(rtwdev);
+ 
+ 	mutex_lock(&rtwdev->mutex);
+ 
+@@ -1624,6 +1628,10 @@
+ 			IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE;
+ 	vht_cap->cap |= (rtwdev->hal.bfee_sts_cap <<
+ 			IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT);
++	rtwdev->txbf.capable = rtw_txbf_capable(rtwdev);
++	if (rtwdev->txbf.capable)
++		vht_cap->cap |= IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
++				(1 << IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_SHIFT);
+ 
+ 	if (rtw_chip_has_rx_ldpc(rtwdev))
+ 		vht_cap->cap |= IEEE80211_VHT_CAP_RXLDPC;
+@@ -2156,6 +2164,7 @@
+ 	INIT_WORK(&rtwdev->tx_work, rtw_tx_work);
+ 	tasklet_setup(&rtwdev->tx_tasklet, rtw_tx_tasklet);
+ 	INIT_WORK(&rtwdev->c2h_work, rtw_c2h_work);
++	rtw_txbf_init(rtwdev);
+ 	INIT_WORK(&rtwdev->ips_work, rtw_ips_work);
+ 	INIT_WORK(&rtwdev->fw_recovery_work, rtw_fw_recovery_work);
+ 	INIT_WORK(&rtwdev->update_beacon_work, rtw_fw_update_beacon_work);
+--- a/drivers/net/wireless/realtek/rtw88/tx.h
++++ b/drivers/net/wireless/realtek/rtw88/tx.h
+@@ -33,18 +33,23 @@
+ #define RTW_TX_DESC_W1_SEC_TYPE GENMASK(23, 22)
+ #define RTW_TX_DESC_W1_PKT_OFFSET GENMASK(28, 24)
+ #define RTW_TX_DESC_W1_MORE_DATA BIT(29)
++#define RTW_TX_DESC_W2_P_AID GENMASK(8, 0)
+ #define RTW_TX_DESC_W2_AGG_EN BIT(12)
+ #define RTW_TX_DESC_W2_SPE_RPT BIT(19)
+ #define RTW_TX_DESC_W2_AMPDU_DEN GENMASK(22, 20)
+ #define RTW_TX_DESC_W2_BT_NULL BIT(23)
++#define RTW_TX_DESC_W2_G_ID GENMASK(29, 24)
+ #define RTW_TX_DESC_W3_HW_SSN_SEL GENMASK(7, 6)
+ #define RTW_TX_DESC_W3_USE_RATE BIT(8)
+ #define RTW_TX_DESC_W3_DISDATAFB BIT(10)
+ #define RTW_TX_DESC_W3_USE_RTS BIT(12)
+ #define RTW_TX_DESC_W3_NAVUSEHDR BIT(15)
+ #define RTW_TX_DESC_W3_MAX_AGG_NUM GENMASK(21, 17)
++#define RTW_TX_DESC_W3_NDPA GENMASK(23, 22)
+ #define RTW_TX_DESC_W4_DATARATE GENMASK(6, 0)
+ #define RTW_TX_DESC_W4_DATARATE_FB_LIMIT GENMASK(12, 8)
++#define RTW_TX_DESC_W4_RTY_LMT_EN BIT(17)
++#define RTW_TX_DESC_W4_RTS_DATA_RTY_LMT GENMASK(23, 18)
+ #define RTW_TX_DESC_W4_RTSRATE GENMASK(28, 24)
+ #define RTW_TX_DESC_W5_DATA_SHORT BIT(4)
+ #define RTW_TX_DESC_W5_DATA_BW GENMASK(6, 5)
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -7,6 +7,7 @@
+ #include "fw.h"
+ #include "ps.h"
+ #include "debug.h"
++#include "txbf.h"
+ 
+ static
+ void rtw_tx_stats(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+@@ -81,6 +82,16 @@
+ 	tx_desc->w8 = le32_encode_bits(pkt_info->en_hwseq, RTW_TX_DESC_W8_EN_HWSEQ);
+ 
+ 	tx_desc->w9 = le32_encode_bits(pkt_info->seq, RTW_TX_DESC_W9_SW_SEQ);
++
++	if (pkt_info->g_id)
++		tx_desc->w2 |= le32_encode_bits(pkt_info->p_aid, RTW_TX_DESC_W2_P_AID) |
++			       le32_encode_bits(pkt_info->g_id, RTW_TX_DESC_W2_G_ID);
++
++	if (pkt_info->ndpa) {
++		tx_desc->w3 |= le32_encode_bits(1, RTW_TX_DESC_W3_NDPA);
++		tx_desc->w4 |= le32_encode_bits(1, RTW_TX_DESC_W4_RTY_LMT_EN) |
++			       le32_encode_bits(5, RTW_TX_DESC_W4_RTS_DATA_RTY_LMT);
++	}
+ 
+ 	if (pkt_info->rts) {
+ 		tx_desc->w4 |= le32_encode_bits(DESC_RATE24M, RTW_TX_DESC_W4_RTSRATE);
+@@ -391,6 +402,9 @@
+ 	pkt_info->stbc = stbc;
+ 	pkt_info->ldpc = ldpc;
+ 
++	if (sta)
++		rtw_txbf_tx(rtwdev, si, pkt_info);
++
+ 	fix_rate = dm_info->fix_rate;
+ 	if (fix_rate < DESC_RATE_MAX) {
+ 		pkt_info->rate = fix_rate;
+--- a/drivers/net/wireless/realtek/rtw88/fw.h
++++ b/drivers/net/wireless/realtek/rtw88/fw.h
+@@ -49,6 +49,7 @@
+ #define RTW_DEBUG_DUMP_TIMES		10
+ 
+ enum rtw_c2h_cmd_id {
++	C2H_TXBF_RPT = 0x02,
+ 	C2H_CCX_TX_RPT = 0x03,
+ 	C2H_BT_INFO = 0x09,
+ 	C2H_BT_MP_INFO = 0x0b,
+--- a/drivers/net/wireless/realtek/rtw88/fw.c
++++ b/drivers/net/wireless/realtek/rtw88/fw.c
+@@ -16,6 +16,7 @@
+ #include "ps.h"
+ #include "phy.h"
+ #include "mac.h"
++#include "txbf.h"
+ 
+ static const struct rtw_hw_reg_desc fw_h2c_regs[] = {
+ 	{REG_FWIMR, MASKDWORD, "FWIMR"},
+@@ -311,6 +312,9 @@
+ 		goto unlock;
+ 
+ 	switch (c2h->id) {
++	case C2H_TXBF_RPT:
++		rtw_txbf_c2h(rtwdev, c2h->payload[0]);
++		break;
+ 	case C2H_CCX_TX_RPT:
+ 		rtw_tx_report_handle(rtwdev, skb, C2H_CCX_TX_RPT);
+ 		break;
+--- a/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -13,6 +13,7 @@
+ #include "ps.h"
+ #include "debug.h"
+ #include "mac.h"
++#include "txbf.h"
+ 
+ static bool rtw_disable_msi;
+ static bool rtw_pci_disable_aspm;
+@@ -1023,6 +1024,12 @@
+ 
+ 		skb_pull(skb, rtwdev->chip->tx_pkt_desc_sz);
+ 
++		/* our own sounding frame, unknown to mac80211 */
++		if (*(__le16 *)skb->data == RTW_FC_NDPA) {
++			dev_kfree_skb_irq(skb);
++			continue;
++		}
++
+ 		info = IEEE80211_SKB_CB(skb);
+ 
+ 		/* enqueue to wait for tx report */
+@@ -1120,6 +1127,11 @@
+ 		} else {
+ 			/* remove rx_desc */
+ 			skb_pull(new, pkt_offset);
++
++			if (unlikely(rtw_txbf_rx_report(rtwdev, new))) {
++				dev_kfree_skb_any(new);
++				goto next_rp;
++			}
+ 
+ 			rtw_update_rx_freq_for_invalid(rtwdev, new, &rx_status, &pkt_stat);
+ 			rtw_rx_stats(rtwdev, pkt_stat.vif, new);
+--- /dev/null
++++ b/drivers/net/wireless/realtek/rtw88/txbf.c
+@@ -0,0 +1,507 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/* Explicit VHT SU transmit beamforming (beamformer side) for RTL8822B APs.
++ *
++ * One client at a time: send NDPA + NDP every 40 ms, the client answers with
++ * a compressed beamforming report. The hardware keeps the matrix and applies
++ * it to frames that carry the partial AID of that client.
++ * Register sequence as in Realtek's GPL-2.0 haltxbf8822b.c.
++ */
++#include <linux/etherdevice.h>
++#include "main.h"
++#include "bf.h"
++#include "debug.h"
++#include "phy.h"
++#include "reg.h"
++#include "tx.h"
++#include "txbf.h"
++
++#define REG_NDPA_RATE_8822B		0x045d
++#define REG_ASSOC_BFMEE_SEL_8822B	0x0714
++#define REG_BB_CSI_INFO_8822B		0x0b58
++#define REG_BB_TXBF_MAP1_8822B		0x19ac
++#define REG_BB_TXBF_MAP2_8822B		0x19b4
++#define REG_BB_TXBF_EN_8822B		0x19e0
++#define REG_BB_BF_REPORT_8822B		0x19f0
++#define REG_BB_BF_WA_8822B		0x19f8
++
++#define BIT_TXBF0_20M			BIT(9)
++#define BIT_TXBF0_40M			BIT(10)
++#define BIT_TXBF0_80M			BIT(11)
++#define BIT_DIS_NDP_BFEN		BIT(15)
++
++#define RTW_TXBF_PERIOD			msecs_to_jiffies(40)
++#define RTW_TXBF_MISS_OFF		3
++#define RTW_TXBF_MISS_DROP		50
++#define RTW_TXBF_BLOCK_WD		30	/* watchdog runs, 2 s each */
++#define RTW_TXBF_GID			63	/* AP to a single station */
++
++/* 0: off (measured no gain), 1: clients on one stream only, 2: every rate */
++static unsigned int rtw_txbf_mode;
++module_param_named(txbf, rtw_txbf_mode, uint, 0644);
++MODULE_PARM_DESC(txbf, "Transmit beamforming on RTL8822BE: 0 off, 1 single stream clients, 2 always");
++
++static struct {
++	unsigned int client;
++	unsigned int steering;
++	unsigned int ndpa;
++	unsigned int report;
++	unsigned int miss;
++	unsigned int switched;
++	unsigned int steered;
++	unsigned int c2h_ok;
++	unsigned int c2h_fail;
++	unsigned int cut;
++	unsigned int ctl;
++} rtw_txbf_stat;
++
++static int rtw_txbf_stat_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf,
++			  "client=%u steering=%u ndpa=%u report=%u miss=%u switched=%u steered=%u c2h_ok=%u c2h_fail=%u cut=%u ctl=%04x\n",
++			  rtw_txbf_stat.client, rtw_txbf_stat.steering,
++			  rtw_txbf_stat.ndpa, rtw_txbf_stat.report,
++			  rtw_txbf_stat.miss, rtw_txbf_stat.switched,
++			  rtw_txbf_stat.steered, rtw_txbf_stat.c2h_ok,
++			  rtw_txbf_stat.c2h_fail, rtw_txbf_stat.cut,
++			  rtw_txbf_stat.ctl);
++}
++
++static const struct kernel_param_ops rtw_txbf_stat_ops = {
++	.get = rtw_txbf_stat_get,
++};
++module_param_cb(txbf_stat, &rtw_txbf_stat_ops, NULL, 0444);
++MODULE_PARM_DESC(txbf_stat, "Transmit beamforming counters");
++
++bool rtw_txbf_capable(struct rtw_dev *rtwdev)
++{
++	return rtw_txbf_mode && rtwdev->chip->id == RTW_CHIP_TYPE_8822B &&
++	       rtw_hci_type(rtwdev) == RTW_HCI_TYPE_PCIE &&
++	       rtwdev->hal.rf_path_num > 1;
++}
++
++static bool rtw_txbf_sta_capable(struct rtw_sta_info *si)
++{
++	struct ieee80211_sta_vht_cap *vht = &si->sta->deflink.vht_cap;
++
++	return si->vif->type == NL80211_IFTYPE_AP && si->sta->aid &&
++	       vht->vht_supported &&
++	       (vht->cap & IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE);
++}
++
++/* With two streams over two antennas steering gains nothing, so the vendor
++ * driver sounds only clients on one stream, and not on the lowest rates.
++ */
++static bool rtw_txbf_rate_ok(struct rtw_sta_info *si, bool active)
++{
++	u8 rate = si->ra_report.desc_rate;
++
++	if (rtw_txbf_mode >= 2)
++		return true;
++
++	return rate >= DESC_RATEVHT1SS_MCS0 + (active ? 2 : 3) &&
++	       rate < DESC_RATEVHT2SS_MCS0;
++}
++
++static void rtw_txbf_steer(struct rtw_dev *rtwdev, bool on)
++{
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++	u16 val = txbf->p_aid | BIT_DIS_NDP_BFEN;
++
++	if (on) {
++		val |= BIT_TXBF0_20M;
++		if (txbf->si->bw_mode >= RTW_CHANNEL_WIDTH_40)
++			val |= BIT_TXBF0_40M;
++		if (txbf->si->bw_mode >= RTW_CHANNEL_WIDTH_80)
++			val |= BIT_TXBF0_80M;
++	}
++
++	if (on != txbf->steering)
++		rtw_txbf_stat.switched++;
++	rtw_write16(rtwdev, REG_TXBF_CTRL, val);
++	WRITE_ONCE(txbf->steering, on);
++	rtw_txbf_stat.steering = on;
++}
++
++static void rtw_txbf_rf_init(struct rtw_dev *rtwdev)
++{
++	u8 path;
++
++	for (path = RF_PATH_A; path <= RF_PATH_B; path++) {
++		rtw_write_rf(rtwdev, path, RF_LUTWE, BIT(19), 1);
++		rtw_write_rf(rtwdev, path, RF_LUTWA, 0xf, 3);
++		rtw_write_rf(rtwdev, path, RF_LUTWD1, RFREG_MASK, 0x00036);
++		rtw_write_rf(rtwdev, path, RF_LUTWD0, RFREG_MASK, 0x5afce);
++		rtw_write_rf(rtwdev, path, RF_LUTWE, BIT(19), 0);
++	}
++}
++
++static void rtw_txbf_attach(struct rtw_dev *rtwdev, struct rtw_sta_info *si)
++{
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++	const u8 *bssid = si->vif->addr;
++	u8 val;
++
++	if (!txbf->rf_ready) {
++		rtw_txbf_rf_init(rtwdev);
++		txbf->map1 = rtw_read32(rtwdev, REG_BB_TXBF_MAP1_8822B);
++		txbf->map2 = rtw_read32(rtwdev, REG_BB_TXBF_MAP2_8822B);
++		txbf->rf_ready = true;
++	}
++
++	/* partial AID: AID + 32 * (BSSID[44:47] ^ BSSID[40:43]) */
++	txbf->p_aid = (si->sta->aid +
++		       (((bssid[5] >> 4) ^ (bssid[5] & 0xf)) << 5)) & 0x1ff;
++	ether_addr_copy(txbf->addr, si->sta->addr);
++	txbf->sounding = false;
++	txbf->report = false;
++	txbf->steering = false;
++	txbf->miss = 0;
++	txbf->ctl = 0;
++
++	rtw_write32(rtwdev, REG_BB_TXBF_MAP1_8822B, 0xe0000433);
++	rtw_write32(rtwdev, REG_BB_TXBF_MAP2_8822B, 0x00000433);
++	rtw_write32_mask(rtwdev, REG_BB_TXBF_EN_8822B, BIT(5) | BIT(4), 3);
++	rtw_write16(rtwdev, REG_TXBF_CTRL, txbf->p_aid | BIT_DIS_NDP_BFEN);
++	val = rtw_read8(rtwdev, REG_TXBF_CTRL + 3);
++	rtw_write8(rtwdev, REG_TXBF_CTRL + 3, (val & 0x2f) | 0xd0);
++	rtw_write16(rtwdev, REG_ASSOC_BFMEE_SEL_8822B, txbf->p_aid);
++
++	WRITE_ONCE(txbf->si, si);
++	rtw_txbf_stat.client = si->sta->aid;
++	rtw_txbf_stat.cut = rtwdev->hal.cut_version;
++	rtw_txbf_stat.ctl = 0;
++	rtw_dbg(rtwdev, RTW_DBG_BF, "txbf: client %pM p_aid %u\n",
++		txbf->addr, txbf->p_aid);
++}
++
++static void rtw_txbf_forget(struct rtw_dev *rtwdev)
++{
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++
++	WRITE_ONCE(txbf->si, NULL);
++	WRITE_ONCE(txbf->steering, false);
++	WRITE_ONCE(txbf->sounding, false);
++	rtw_txbf_stat.client = 0;
++	rtw_txbf_stat.steering = 0;
++}
++
++static void rtw_txbf_detach(struct rtw_dev *rtwdev)
++{
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++
++	rtw_txbf_forget(rtwdev);
++	rtw_write16(rtwdev, REG_TXBF_CTRL, 0);
++	rtw_write16(rtwdev, REG_ASSOC_BFMEE_SEL_8822B, 0);
++	rtw_write32_mask(rtwdev, REG_BB_BF_WA_8822B, BIT(16), 0);
++	rtw_write32(rtwdev, REG_BB_TXBF_MAP1_8822B, txbf->map1);
++	rtw_write32(rtwdev, REG_BB_TXBF_MAP2_8822B, txbf->map2);
++}
++
++/* C-cut and older cannot take the report layout from the frame itself */
++static void rtw_txbf_set_report_info(struct rtw_dev *rtwdev, u16 ctl)
++{
++	u8 nc = ctl & 0x7, nr = (ctl >> 3) & 0x7, bw = (ctl >> 6) & 0x3;
++	u8 ng = (ctl >> 8) & 0x3, codebook = (ctl >> 10) & 0x1;
++
++	if (rtwdev->hal.cut_version > RTW_CHIP_VER_CUT_C)
++		return;
++
++	rtw_write32_mask(rtwdev, REG_BB_BF_WA_8822B, GENMASK(22, 20), 1);
++	rtw_write32_mask(rtwdev, REG_BB_BF_WA_8822B, GENMASK(25, 23), 0);
++	rtw_write32_mask(rtwdev, REG_BB_BF_WA_8822B, BIT(16), 1);
++	rtw_write32_mask(rtwdev, REG_BB_BF_REPORT_8822B, GENMASK(5, 0), 0x1f);
++	rtw_write32_mask(rtwdev, REG_BB_BF_REPORT_8822B, GENMASK(7, 6), nc & 3);
++	rtw_write32_mask(rtwdev, REG_BB_BF_REPORT_8822B, GENMASK(9, 8), nr & 3);
++	rtw_write32_mask(rtwdev, REG_BB_BF_REPORT_8822B, GENMASK(11, 10), ng);
++	rtw_write32_mask(rtwdev, REG_BB_BF_REPORT_8822B, GENMASK(13, 12),
++			 codebook);
++	rtw_write32_mask(rtwdev, REG_BB_CSI_INFO_8822B, GENMASK(3, 2), bw);
++	rtw_write32_mask(rtwdev, REG_BB_CSI_INFO_8822B, GENMASK(7, 4), 0);
++	rtw_write32_mask(rtwdev, REG_BB_CSI_INFO_8822B, GENMASK(9, 8), bw);
++	rtw_write32_mask(rtwdev, REG_BB_CSI_INFO_8822B, GENMASK(13, 10), 0);
++}
++
++static int rtw_txbf_send_ndpa(struct rtw_dev *rtwdev)
++{
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++	struct rtw_tx_pkt_info pkt_info = {0};
++	struct rtw_sta_info *si = txbf->si;
++	u32 headroom = rtwdev->chip->tx_pkt_desc_sz;
++	struct rtw_txbf_ndpa *ndpa;
++	struct sk_buff *skb;
++	u16 duration = 2 * 16 + 44;
++	int ret;
++
++	skb = dev_alloc_skb(headroom + sizeof(*ndpa));
++	if (!skb)
++		return -ENOMEM;
++
++	skb_reserve(skb, headroom);
++	ndpa = skb_put_zero(skb, sizeof(*ndpa));
++
++	if (si->bw_mode >= RTW_CHANNEL_WIDTH_80)
++		duration += 40;
++	else if (si->bw_mode == RTW_CHANNEL_WIDTH_40)
++		duration += 87;
++	else
++		duration += 180;
++
++	ndpa->frame_control = RTW_FC_NDPA;
++	ndpa->duration = cpu_to_le16(duration);
++	ether_addr_copy(ndpa->ra, si->sta->addr);
++	ether_addr_copy(ndpa->ta, si->vif->addr);
++	ndpa->token = (txbf->token++ & 0x3f) << 2;
++	/* feedback type SU, Nc index reserved */
++	put_unaligned_le16(si->sta->aid & 0xfff, &ndpa->sta_info);
++
++	pkt_info.tx_pkt_size = skb->len;
++	pkt_info.offset = headroom;
++	pkt_info.mac_id = si->mac_id;
++	pkt_info.rate_id = si->rate_id;
++	/* the hardware sends the NDP itself, this is its rate */
++	pkt_info.rate = DESC_RATEVHT2SS_MCS0;
++	pkt_info.bw = si->bw_mode;
++	pkt_info.use_rate = true;
++	pkt_info.dis_rate_fallback = true;
++	pkt_info.dis_qselseq = true;
++	pkt_info.nav_use_hdr = true;
++	pkt_info.ls = true;
++	pkt_info.ndpa = true;
++	pkt_info.g_id = RTW_TXBF_GID;
++	pkt_info.p_aid = txbf->p_aid;
++
++	/* 6M for the NDPA on weak links, 24M otherwise */
++	rtw_write8(rtwdev, REG_NDPA_RATE_8822B,
++		   rtwdev->dm_info.min_rssi > 30 ? DESC_RATE24M : DESC_RATE6M);
++
++	/* the management ring is also filled from softirq context */
++	local_bh_disable();
++	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
++	if (!ret)
++		rtw_hci_tx_kick_off(rtwdev);
++	local_bh_enable();
++
++	if (ret)
++		dev_kfree_skb_any(skb);
++
++	return ret;
++}
++
++static void rtw_txbf_sound_work(struct work_struct *work)
++{
++	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev,
++					      txbf.sound_work.work);
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++
++	mutex_lock(&rtwdev->mutex);
++
++	if (!test_bit(RTW_FLAG_RUNNING, rtwdev->flags) || !txbf->si)
++		goto unlock;
++
++	if (!rtw_txbf_mode) {
++		rtw_txbf_detach(rtwdev);
++		goto unlock;
++	}
++
++	if (txbf->sounding && !READ_ONCE(txbf->report)) {
++		rtw_txbf_stat.miss++;
++		if (++txbf->miss >= RTW_TXBF_MISS_DROP) {
++			ether_addr_copy(txbf->block_addr, txbf->addr);
++			txbf->block = RTW_TXBF_BLOCK_WD;
++			rtw_txbf_detach(rtwdev);
++			goto unlock;
++		}
++		if (txbf->miss >= RTW_TXBF_MISS_OFF && txbf->steering)
++			rtw_txbf_steer(rtwdev, false);
++	}
++	WRITE_ONCE(txbf->sounding, false);
++
++	/* the watchdog starts this work again when the rate fits */
++	if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags) ||
++	    !rtw_txbf_rate_ok(txbf->si, txbf->steering)) {
++		if (txbf->steering)
++			rtw_txbf_steer(rtwdev, false);
++		goto unlock;
++	}
++
++	/* no traffic, or the client sleeps and mac80211 holds its frames */
++	if (xchg(&txbf->tx_pkts, 0)) {
++		WRITE_ONCE(txbf->report, false);
++		WRITE_ONCE(txbf->sounding, true);
++		if (rtw_txbf_send_ndpa(rtwdev))
++			WRITE_ONCE(txbf->sounding, false);
++		else
++			rtw_txbf_stat.ndpa++;
++	}
++
++	ieee80211_queue_delayed_work(rtwdev->hw, &txbf->sound_work,
++				     RTW_TXBF_PERIOD);
++unlock:
++	mutex_unlock(&rtwdev->mutex);
++}
++
++static void rtw_txbf_report_work(struct work_struct *work)
++{
++	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev,
++					      txbf.report_work);
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++	u16 ctl;
++
++	mutex_lock(&rtwdev->mutex);
++
++	if (!test_bit(RTW_FLAG_RUNNING, rtwdev->flags) || !txbf->si ||
++	    !READ_ONCE(txbf->report))
++		goto unlock;
++
++	txbf->miss = 0;
++	ctl = READ_ONCE(txbf->report_ctl);
++	if (ctl != txbf->ctl || !txbf->steering) {
++		txbf->ctl = ctl;
++		rtw_txbf_stat.ctl = ctl;
++		rtw_txbf_set_report_info(rtwdev, ctl);
++		rtw_txbf_steer(rtwdev, true);
++	}
++unlock:
++	mutex_unlock(&rtwdev->mutex);
++}
++
++/* Called for every received frame, returns true for a report we asked for */
++bool rtw_txbf_rx_report(struct rtw_dev *rtwdev, struct sk_buff *skb)
++{
++	struct ieee80211_hdr_3addr *hdr = (void *)skb->data;
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++	const u8 *body;
++
++	if (likely(!READ_ONCE(txbf->sounding)))
++		return false;
++
++	/* category VHT, action compressed beamforming, 3 bytes MIMO control */
++	if (skb->len < sizeof(*hdr) + 5 ||
++	    (hdr->frame_control & cpu_to_le16(IEEE80211_FCTL_FTYPE |
++					      IEEE80211_FCTL_STYPE)) !=
++	    cpu_to_le16(IEEE80211_FTYPE_MGMT | RTW_STYPE_ACTION_NO_ACK) ||
++	    !ether_addr_equal(hdr->addr2, txbf->addr))
++		return false;
++
++	body = skb->data + sizeof(*hdr);
++	if (body[0] != WLAN_CATEGORY_VHT ||
++	    body[1] != WLAN_VHT_ACTION_COMPRESSED_BF)
++		return false;
++
++	WRITE_ONCE(txbf->report_ctl, get_unaligned_le16(body + 2));
++	WRITE_ONCE(txbf->report, true);
++	rtw_txbf_stat.report++;
++	ieee80211_queue_work(rtwdev->hw, &txbf->report_work);
++
++	return true;
++}
++EXPORT_SYMBOL(rtw_txbf_rx_report);
++
++void rtw_txbf_tx(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
++		 struct rtw_tx_pkt_info *pkt_info)
++{
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++
++	if (likely(READ_ONCE(txbf->si) != si))
++		return;
++
++	WRITE_ONCE(txbf->tx_pkts, 1);
++	pkt_info->g_id = RTW_TXBF_GID;
++	pkt_info->p_aid = txbf->p_aid;
++	if (READ_ONCE(txbf->steering)) {
++		/* a frame is either space-time coded or steered */
++		pkt_info->stbc = false;
++		rtw_txbf_stat.steered++;
++	}
++}
++
++/* Firmware notice, only counted: the report itself tells more */
++void rtw_txbf_c2h(struct rtw_dev *rtwdev, u8 status)
++{
++	if (status & BIT(0))
++		rtw_txbf_stat.c2h_ok++;
++	else
++		rtw_txbf_stat.c2h_fail++;
++}
++
++struct rtw_txbf_pick {
++	struct rtw_dev *rtwdev;
++	struct rtw_sta_info *best;
++};
++
++static void rtw_txbf_pick_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct rtw_sta_info *si = (struct rtw_sta_info *)sta->drv_priv;
++	struct rtw_txbf_pick *pick = data;
++	struct rtw_txbf *txbf = &pick->rtwdev->txbf;
++
++	if (!rtw_txbf_sta_capable(si) || !rtw_txbf_rate_ok(si, false))
++		return;
++
++	if (txbf->block && ether_addr_equal(txbf->block_addr, sta->addr))
++		return;
++
++	/* the weakest link has the most to gain */
++	if (!pick->best || ewma_rssi_read(&si->avg_rssi) <
++			   ewma_rssi_read(&pick->best->avg_rssi))
++		pick->best = si;
++}
++
++void rtw_txbf_watchdog(struct rtw_dev *rtwdev)
++{
++	struct rtw_txbf_pick pick = { .rtwdev = rtwdev };
++	struct rtw_txbf *txbf = &rtwdev->txbf;
++
++	lockdep_assert_held(&rtwdev->mutex);
++
++	if (!txbf->capable)
++		return;
++
++	if (!rtw_txbf_mode) {
++		if (txbf->si)
++			rtw_txbf_detach(rtwdev);
++		return;
++	}
++
++	if (txbf->block)
++		txbf->block--;
++
++	if (!txbf->si || !rtw_txbf_rate_ok(txbf->si, txbf->steering)) {
++		rtw_iterate_stas_atomic(rtwdev, rtw_txbf_pick_iter, &pick);
++		if (pick.best && pick.best != txbf->si) {
++			if (txbf->si)
++				rtw_txbf_detach(rtwdev);
++			rtw_txbf_attach(rtwdev, pick.best);
++		}
++	}
++
++	if (txbf->si && rtw_txbf_rate_ok(txbf->si, txbf->steering))
++		ieee80211_queue_delayed_work(rtwdev->hw, &txbf->sound_work, 0);
++}
++
++void rtw_txbf_sta_remove(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
++			 bool hw_ok)
++{
++	if (rtwdev->txbf.si != si)
++		return;
++
++	if (hw_ok && test_bit(RTW_FLAG_RUNNING, rtwdev->flags))
++		rtw_txbf_detach(rtwdev);
++	else
++		rtw_txbf_forget(rtwdev);
++}
++
++/* called without the mutex, after RTW_FLAG_RUNNING was cleared */
++void rtw_txbf_stop(struct rtw_dev *rtwdev)
++{
++	cancel_delayed_work_sync(&rtwdev->txbf.sound_work);
++	cancel_work_sync(&rtwdev->txbf.report_work);
++	rtw_txbf_forget(rtwdev);
++	rtwdev->txbf.rf_ready = false;
++}
++
++void rtw_txbf_init(struct rtw_dev *rtwdev)
++{
++	INIT_DELAYED_WORK(&rtwdev->txbf.sound_work, rtw_txbf_sound_work);
++	INIT_WORK(&rtwdev->txbf.report_work, rtw_txbf_report_work);
++}
+--- /dev/null
++++ b/drivers/net/wireless/realtek/rtw88/txbf.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
++#ifndef __RTW_TXBF_H_
++#define __RTW_TXBF_H_
++
++#define RTW_FC_NDPA			cpu_to_le16(0x0054)
++#define RTW_STYPE_ACTION_NO_ACK		0x00e0
++
++struct rtw_txbf_ndpa {
++	__le16 frame_control;
++	__le16 duration;
++	u8 ra[ETH_ALEN];
++	u8 ta[ETH_ALEN];
++	u8 token;
++	__le16 sta_info;
++} __packed;
++
++bool rtw_txbf_capable(struct rtw_dev *rtwdev);
++void rtw_txbf_init(struct rtw_dev *rtwdev);
++void rtw_txbf_stop(struct rtw_dev *rtwdev);
++void rtw_txbf_watchdog(struct rtw_dev *rtwdev);
++void rtw_txbf_sta_remove(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
++			 bool hw_ok);
++void rtw_txbf_tx(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
++		 struct rtw_tx_pkt_info *pkt_info);
++bool rtw_txbf_rx_report(struct rtw_dev *rtwdev, struct sk_buff *skb);
++void rtw_txbf_c2h(struct rtw_dev *rtwdev, u8 status);
++
++#endif

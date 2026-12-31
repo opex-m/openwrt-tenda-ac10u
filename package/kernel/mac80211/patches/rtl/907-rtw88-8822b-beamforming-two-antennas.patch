@@ -1,0 +1,85 @@
+--- a/drivers/net/wireless/realtek/rtw88/txbf.c
++++ b/drivers/net/wireless/realtek/rtw88/txbf.c
+@@ -35,8 +35,11 @@
+ #define RTW_TXBF_BLOCK_WD		30	/* watchdog runs, 2 s each */
+ #define RTW_TXBF_GID			63	/* AP to a single station */
+ 
+-/* 0: off (measured no gain), 1: clients on one stream only, 2: every rate */
+-static unsigned int rtw_txbf_mode;
++/* 0: off (default), 1: clients on one stream only as in the vendor firmware, 2: every
++ * rate. Clients learn about it when they connect, so the driver has to be
++ * loaded with 1 or 2. Writing 0 later stops sounding and steering only.
++ */
++static unsigned int rtw_txbf_mode;
+ module_param_named(txbf, rtw_txbf_mode, uint, 0644);
+ MODULE_PARM_DESC(txbf, "Transmit beamforming on RTL8822BE: 0 off, 1 single stream clients, 2 always");
+ 
+--- a/drivers/net/wireless/realtek/rtw88/phy.c
++++ b/drivers/net/wireless/realtek/rtw88/phy.c
+@@ -2289,6 +2289,14 @@
+ 		 */
+ 		cap = 2 * clamp(rtwdev->hw->conf.power_level, 0, 30) - 6 -
+ 		      rtwdev->hal.tx_pwr_by_rate_base_5g[rf_path][rs];
++		/*
++		 * With beamforming one stream leaves from both antennas and
++		 * adds up at the client: another 3 dB towards it.
++		 */
++		if (rtwdev->txbf.capable && (rs == RTW_RATE_SECTION_OFDM ||
++					     rs == RTW_RATE_SECTION_HT_1S ||
++					     rs == RTW_RATE_SECTION_VHT_1S))
++			cap -= 6;
+ 		idx = (int)tx_power + min_t(int, offset, cap) + pwr_param.pwr_remnant;
+ 		return clamp_t(int, idx, 0, rtwdev->chip->max_power_index);
+ 	}
+--- a/drivers/net/wireless/realtek/rtw88/rtw8822b.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8822b.c
+@@ -288,6 +288,19 @@
+ 	rtw_bf_phy_init(rtwdev);
+ 	/* Grouping bitmap parameters */
+ 	rtw_write32(rtwdev, 0x1C94, 0xAFFFAFFF);
++
++	/* as the vendor AP firmware does when it may steer */
++	if (rtwdev->txbf.capable) {
++		rtw_write32(rtwdev, 0x1c80, 0x314c314c);
++		rtw_write32(rtwdev, 0x1c84, 0x30cc30cc);
++		rtw_write32(rtwdev, 0x1c88, 0x350c350c);
++		rtw_write32(rtwdev, 0x1c8c, 0x328c328c);
++		rtw_write32(rtwdev, 0x1c90, 0x314c314c);
++		rtw_write32(rtwdev, 0x1c94, 0x3a0c3a0c);
++		rtw_write32(rtwdev, 0x1c98, 0x350c350c);
++		rtw_write32(rtwdev, 0x1c9c, 0x328c328c);
++		rtw_write32(rtwdev, 0x1cac, 0x328c328c);
++	}
+ }
+ 
+ static void rtw8822b_phy_set_param(struct rtw_dev *rtwdev)
+@@ -315,7 +328,8 @@
+ 	/* post init after header files config */
+ 	rtw_write32_set(rtwdev, REG_RXPSEL, BIT_RX_PSEL_RST);
+ 
+-	is_tx2_path = false;
++	/* steering one stream needs both antennas, not only A */
++	is_tx2_path = rtwdev->txbf.capable;
+ 	rtw8822b_config_trx_mode(rtwdev, hal->antenna_tx, hal->antenna_rx,
+ 				 is_tx2_path);
+ 	rtw_phy_init(rtwdev);
+@@ -980,7 +994,8 @@
+ 	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWE, RFREG_MASK, 0x80000);
+ 	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWA, RFREG_MASK, 0x00001);
+ 	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWD1, RFREG_MASK, 0x00034);
+-	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWD0, RFREG_MASK, 0x4080c);
++	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWD0, RFREG_MASK,
++		     rtwdev->txbf.capable ? 0x4080e : 0x4080c);
+ 	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWE, RFREG_MASK, 0x00000);
+ 	rtw_write_rf(rtwdev, RF_PATH_A, RF_LUTWE, RFREG_MASK, 0x00000);
+ 
+@@ -1159,7 +1174,8 @@
+ 	hal->antenna_rx = antenna_rx;
+ 
+ 	if (test_bit(RTW_FLAG_POWERON, rtwdev->flags))
+-		rtw8822b_config_trx_mode(rtwdev, antenna_tx, antenna_rx, false);
++		rtw8822b_config_trx_mode(rtwdev, antenna_tx, antenna_rx,
++					 rtwdev->txbf.capable);
+ 
+ 	return 0;
+ }

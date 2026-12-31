@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt RTL8197F scaffold <noreply@example.invalid>
+Date: Tue, 7 Jul 2026 00:00:00 +0900
+Subject: [PATCH] spi: add Realtek Sheipa SPI memory scaffold
+
+Add a polling-first spi-mem scaffold for the Realtek Sheipa SPI controller used
+as the RTL8197F boot flash controller. JEDEC/read/erase/program sequences are
+left as TODOs until the controller contract is forward-ported from the GPLv2
+8devices reference driver.
+
+---
+ drivers/spi/Kconfig                  |  10 +++
+ drivers/spi/Makefile                 |   1 +
+ drivers/spi/spi-realtek-sheipa.c     | 145 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 156 insertions(+)
+ create mode 100644 drivers/spi/spi-realtek-sheipa.c
+
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -1254,6 +1254,17 @@ config SPI_REALTEK_SNAND
+ 	help
+ 	  This selects the Realtek SPI NAND Flash controller driver.
+ 
++config SPI_REALTEK_SHEIPA
++	tristate "Realtek Sheipa SPI flash controller scaffold"
++	depends on MACH_REALTEK_RTL819X || COMPILE_TEST
++	depends on SPI_MEM
++	help
++	  Enable a provisional spi-mem driver for the Realtek Sheipa SPI
++	  controller used by RTL8197F-class SoCs for boot SPI NOR. The initial
++	  implementation is polling-only and supports the read-only operations
++	  needed for early SPI NOR probing. Erase and page program sequences
++	  remain TODOs.
++
+ config SPI_S3C64XX
+ 	tristate "Samsung S3C64XX series type SPI"
+ 	depends on PLAT_SAMSUNG || ARCH_S5PV210 || ARCH_EXYNOS || COMPILE_TEST
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -128,4 +128,5 @@ obj-$(CONFIG_SPI_RB4XX)			+= spi-rb4xx.o
+ obj-$(CONFIG_SPI_REALTEK_SNAND)		+= spi-realtek-rtl-snand.o
++obj-$(CONFIG_SPI_REALTEK_SHEIPA)	+= spi-realtek-sheipa.o
+ obj-$(CONFIG_SPI_RPCIF)			+= spi-rpc-if.o
+ obj-$(CONFIG_SPI_RSPI)			+= spi-rspi.o
+ obj-$(CONFIG_SPI_RZV2H_RSPI)		+= spi-rzv2h-rspi.o

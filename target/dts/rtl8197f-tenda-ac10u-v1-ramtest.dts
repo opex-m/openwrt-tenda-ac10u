@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Rehearsal of the flash image without writing the flash: the complete firmware
+ * partition sits in RAM. The real chip is read-only and is only used for the
+ * factory data.
+ */
+/include/ "rtl8197f-tenda-ac10u-v1.dts"
+
+/ {
+    model = "Tenda AC10U V1.1 (RAM test)";
+    reserved-memory {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+        fw@e00000 { reg = <0x00e00000 0x800000>; no-map; };
+    };
+    ramflash@e00000 {
+        compatible = "mtd-ram";
+        /* physmap only handles power-of-two windows. */
+        reg = <0x00e00000 0x800000>;
+        bank-width = <4>;
+        partitions {
+            compatible = "fixed-partitions";
+            #address-cells = <1>;
+            #size-cells = <1>;
+            partition@0 {
+                compatible = "tenda,ac10u-firmware";
+                label = "firmware";
+                reg = <0 0x7d0000>;
+            };
+        };
+    };
+};
+&spi0 { /delete-property/ tenda,allow-write; };
+&flash_parts {
+    /delete-node/ partition@30000;
+    partition@30000 { label = "stock"; reg = <0x30000 0x7d0000>; read-only; };
+};

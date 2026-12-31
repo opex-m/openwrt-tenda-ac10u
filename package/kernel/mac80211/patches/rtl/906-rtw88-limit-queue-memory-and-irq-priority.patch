@@ -1,0 +1,38 @@
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -2338,6 +2338,11 @@
+ 
+ 	rtw_led_init(rtwdev);
+ 
++	/* mac80211 lets a VHT device queue 16 MB, a router with 64 MB of RAM
++	 * then runs out of memory when a client is slower than the wire.
++	 */
++	hw->wiphy->txq_memory_limit = 4 << 20;
++
+ 	ret = ieee80211_register_hw(hw);
+ 	if (ret) {
+ 		rtw_err(rtwdev, "failed to register hw\n");
+--- a/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -4,6 +4,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/sched/rt.h>
+ #include "main.h"
+ #include "pci.h"
+ #include "reg.h"
+@@ -1208,6 +1209,13 @@
+ 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+ 	u32 irq_status[4];
+ 	bool rx = false;
++
++	/* Threaded handlers start with real-time priority. This one also runs
++	 * the pending softirqs, i.e. forwards packets, so on a single core it
++	 * stopped every program for as long as the traffic lasted.
++	 */
++	if (unlikely(rt_task(current)))
++		sched_set_normal(current, 0);
+ 
+ 	spin_lock_bh(&rtwpci->irq_lock);
+ 	rtw_pci_irq_recognized(rtwdev, rtwpci, irq_status);

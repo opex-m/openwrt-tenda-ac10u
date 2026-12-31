@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/dts-v1/;
+
+/ {
+    compatible = "tenda,ac10u-v1.1", "realtek,rtl8197f";
+    model = "Tenda AC10U V1.1";
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    aliases { ethernet0 = &eth0; serial0 = &uart1; };
+    chosen {
+        stdout-path = "serial0:115200n8";
+        bootargs = "earlycon console=ttyS0,115200n8 loglevel=7 panic=5";
+    };
+    memory@0 {
+        device_type = "memory";
+        reg = <0 0x04000000>;
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 {
+            compatible = "mips,mips24Kc";
+            device_type = "cpu";
+            reg = <0>;
+            clock-frequency = <999000000>;
+        };
+    };
+    cpuintc: interrupt-controller {
+        compatible = "mti,cpu-interrupt-controller";
+        interrupt-controller;
+        #address-cells = <0>;
+        #interrupt-cells = <1>;
+    };
+    watchdog@18003118 {
+        compatible = "realtek,rtl8197f-wdt";
+        reg = <0x18003118 8>;
+    };
+    interrupt-controller@18003000 {
+        compatible = "realtek,rtl8197f-ictl";
+        reg = <0x18003000 0x38>;
+        interrupt-controller;
+        #address-cells = <0>;
+        #interrupt-cells = <1>;
+    };
+    radio-data {
+        compatible = "tenda,ac10u-radio-data";
+        nvmem-layout {
+            compatible = "fixed-layout";
+            #address-cells = <1>;
+            #size-cells = <1>;
+            rtl8822b_calibration: calibration@0 { reg = <0 0x640>; };
+            rtl8197f_calibration: calibration@640 { reg = <0x640 0x640>; };
+            factory_mac: mac-address@c80 { reg = <0xc80 6>; };
+        };
+    };
+    spi0: spi@18143000 {
+        compatible = "realtek,rtl8197f-sheipa-spi";
+        tenda,allow-write;
+        reg = <0x18143000 0x1000>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        flash@0 {
+            compatible = "jedec,spi-nor";
+            reg = <0>;
+            spi-max-frequency = <18000000>;
+            flash_parts: partitions {
+                compatible = "fixed-partitions";
+                #address-cells = <1>;
+                #size-cells = <1>;
+                /* First 192 KiB: boot code and per-unit factory data. */
+                partition@0 { label = "bootloader"; reg = <0x0 0x20000>; read-only; };
+                partition@20000 { label = "factory"; reg = <0x20000 0x10000>; read-only; };
+                fw_part: partition@30000 {
+                    compatible = "tenda,ac10u-firmware";
+                    label = "firmware";
+                    reg = <0x30000 0x7d0000>;
+                };
+            };
+        };
+    };
+    wifi2g: wifi@18640000 {
+        compatible = "realtek,rtl8197f-wifi";
+        reg = <0x18640000 0x10000>;
+        interrupt-parent = <&cpuintc>;
+        interrupts = <6>;
+        nvmem-cells = <&rtl8197f_calibration>;
+        nvmem-cell-names = "calibration";
+        status = "okay";
+    };
+	pcie: pcie@18b00000 {
+		/*
+		 * Single-lane root port. reg order is what the driver expects:
+		 * root-port config, root-port extended block (MDIO/PHY power),
+		 * downstream device config, and the system register window it
+		 * shares with the ethernet for clocks, PERST# and the ictl.
+		 *
+		 * All four INTx lines collapse onto one SoC interrupt, which the
+		 * BSP routes to CPU IP5 -- like the switch core on IP4, it does
+		 * not go through the ictl cascade.
+		 */
+		compatible = "realtek,rtl8197f-pcie";
+		reg = <0x18b00000 0x1000>,
+		      <0x18b01000 0x1000>,
+		      <0x18b10000 0x1000>,
+		      <0x18000000 0x4000>;
+		device_type = "pci";
+		bus-range = <0x00 0x01>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		/*
+		 * MEM only. The SoC also decodes a 2 MB PCIe IO window at
+		 * 0x18c00000, but the PCI core caps IO space at 64 KB, so
+		 * advertising it just collides with ioport_resource and fails
+		 * the probe. The Wi-Fi endpoint uses MMIO BARs anyway.
+		 */
+		ranges = <0x02000000 0 0x19000000 0x19000000 0 0x00c00000>;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 0>;
+		interrupt-map = <0 0 0 0 &cpuintc 5>;
+		status = "okay";
+	};
+    eth0: ethernet@18010000 {
+        compatible = "realtek,rtl8197f-eth";
+        reg = <0x18010000 0x200>;
+        interrupt-parent = <&cpuintc>;
+        interrupts = <4>;
+        nvmem-cells = <&factory_mac>;
+        nvmem-cell-names = "mac-address";
+    };
+    gpio: gpio@1800350c {
+        compatible = "brcm,bcm6345-gpio";
+        reg = <0x1800350c 4>, <0x18003508 4>;
+        reg-names = "dat", "dirout";
+        gpio-controller;
+        #gpio-cells = <2>;
+        ngpios = <32>;
+    };
+    /* Second GPIO bank, ports E-H. The boot code uses bit 22 as its button. */
+    gpio2: gpio@18003528 {
+        compatible = "brcm,bcm6345-gpio";
+        reg = <0x18003528 4>, <0x18003524 4>;
+        reg-names = "dat", "dirout";
+        gpio-controller;
+        #gpio-cells = <2>;
+        ngpios = <32>;
+    };
+    keys {
+        compatible = "gpio-keys-polled";
+        poll-interval = <20>;
+        reset {
+            label = "reset";
+            linux,code = <0x198>;
+            gpios = <&gpio2 22 1>;
+            debounce-interval = <60>;
+        };
+    };
+    switch {
+        compatible = "realtek,rtl8365mb";
+        mdc-gpios = <&gpio 18 0>;
+        mdio-gpios = <&gpio 19 0>;
+        ethernet-ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+            port@0 { reg = <0>; label = "lan3"; phy-handle = <&phy0>; };
+            port@1 { reg = <1>; label = "lan2"; phy-handle = <&phy1>; };
+            port@2 { reg = <2>; label = "lan1"; phy-handle = <&phy2>; };
+            port@3 { reg = <3>; label = "wan"; phy-handle = <&phy3>; };
+            port@6 {
+                reg = <6>;
+                ethernet = <&eth0>;
+                phy-mode = "rgmii";
+                /* Tenda boot monitor EXT1 reg 0x1307, TX=0 RX=2. */
+                rx-internal-delay-ps = <600>;
+                tx-internal-delay-ps = <0>;
+                fixed-link { speed = <1000>; full-duplex; };
+            };
+        };
+        mdio {
+            compatible = "realtek,smi-mdio";
+            #address-cells = <1>;
+            #size-cells = <0>;
+            phy0: ethernet-phy@0 { reg = <0>; };
+            phy1: ethernet-phy@1 { reg = <1>; };
+            phy2: ethernet-phy@2 { reg = <2>; };
+            phy3: ethernet-phy@3 { reg = <3>; };
+        };
+    };
+    usb@18021000 {
+        compatible = "generic-ehci";
+        reg = <0x18021000 0x1000>;
+        interrupt-parent = <&cpuintc>;
+        interrupts = <2>;
+    };
+    usb@18020000 {
+        compatible = "generic-ohci";
+        reg = <0x18020000 0x1000>;
+        interrupt-parent = <&cpuintc>;
+        interrupts = <2>;
+    };
+    uart1: serial@18147000 {
+        compatible = "realtek,rtl8197f-uart";
+        reg = <0x18147000 0x100>;
+        reg-shift = <2>;
+        reg-io-width = <4>;
+        /* Nominal reference, divisor 54. Use 8250 polling for first boot. */
+        clock-frequency = <99532800>;
+        status = "okay";
+    };
+};
+
+&pcie {
+	pcie@0,0 {
+		reg = <0x0000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "pci10ec,b822";
+			reg = <0x0000 0 0 0 0>;
+			ieee80211-freq-limit = <5000000 6000000>;
+			nvmem-cells = <&rtl8822b_calibration>;
+			nvmem-cell-names = "rtl8197f-calibration";
+		};
+	};
+};

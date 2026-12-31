@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Sensible channels for a fresh configuration. The country is left unset on
+# purpose: the owner has to choose it, channels and power depend on it. Settings
+# kept over an upgrade are not touched.
+[ -e /etc/config/wireless ] || wifi config
+for r in $(uci -q show wireless | sed -n 's/^wireless\.\([A-Za-z0-9_]*\)=wifi-device$/\1/p'); do
+    [ -z "$(uci -q get "wireless.$r.country")" ] || continue
+    [ "$(uci -q get "wireless.default_$r.disabled")" = 1 ] || continue
+    case "$(uci -q get "wireless.$r.band")" in
+        2g) uci set "wireless.$r.channel=6"; uci set "wireless.$r.htmode=HT20" ;;
+        5g) uci set "wireless.$r.channel=36"; uci set "wireless.$r.htmode=VHT80" ;;
+    esac
+done
+uci -q commit wireless
+# Software flow offloading: routed packets bypass most of the firewall path.
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
+    uci -q set firewall.@defaults[0].flow_offloading=1 && uci -q commit firewall
+fi
+exit 0

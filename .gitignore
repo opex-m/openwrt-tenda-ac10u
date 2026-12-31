@@ -1,0 +1,5 @@
+out/
+logs/
+__pycache__/
+*.bin
+*.ram

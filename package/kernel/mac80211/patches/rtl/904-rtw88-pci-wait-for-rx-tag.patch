@@ -1,0 +1,63 @@
+Wait for a late RX descriptor instead of reading a stale frame.
+
+--- a/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -20,6 +20,15 @@
+ module_param_named(disable_aspm, rtw_pci_disable_aspm, bool, 0644);
+ MODULE_PARM_DESC(disable_msi, "Set Y to disable MSI interrupt support");
+ MODULE_PARM_DESC(disable_aspm, "Set Y to disable PCI ASPM support");
++
++static unsigned int rtw_pci_rx_tag_late;
++static unsigned int rtw_pci_rx_tag_lost;
++module_param_named(rx_tag_late, rtw_pci_rx_tag_late, uint, 0444);
++module_param_named(rx_tag_lost, rtw_pci_rx_tag_lost, uint, 0444);
++MODULE_PARM_DESC(rx_tag_late, "RX frames that reached memory after the ring index");
++MODULE_PARM_DESC(rx_tag_lost, "RX frames whose tag never matched");
++
++#define RTW_PCI_RX_TAG_WAIT_US	100
+ 
+ static const u32 rtw_pci_tx_queue_idx_addr[] = {
+ 	[RTW_TX_QUEUE_BK]	= RTK_PCI_TXBD_IDX_BKQ,
+@@ -689,14 +698,37 @@
+ 	struct rtw_pci_rx_buffer_desc *buf_desc;
+ 	u32 desc_sz = chip->rx_buf_desc_sz;
+ 	u16 total_pkt_size;
++	int wait = RTW_PCI_RX_TAG_WAIT_US;
+ 
+ 	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
+ 						     idx * desc_sz);
+-	total_pkt_size = le16_to_cpu(buf_desc->total_pkt_size);
+-
+-	/* rx tag mismatch, throw a warning */
+-	if (total_pkt_size != rtwpci->rx_tag)
+-		rtw_warn(rtwdev, "pci bus timeout, check dma status\n");
++	total_pkt_size = le16_to_cpu(READ_ONCE(buf_desc->total_pkt_size));
++
++	/* The ring index can be read before the descriptor and the frame have
++	 * landed in memory. Give them a moment, like rtw89 does.
++	 */
++	if (unlikely(total_pkt_size != rtwpci->rx_tag)) {
++		do {
++			udelay(1);
++			total_pkt_size =
++				le16_to_cpu(READ_ONCE(buf_desc->total_pkt_size));
++		} while (total_pkt_size != rtwpci->rx_tag && --wait);
++
++		if (total_pkt_size == rtwpci->rx_tag) {
++			rtw_pci_rx_tag_late++;
++		} else {
++			rtw_pci_rx_tag_lost++;
++			rtw_warn(rtwdev,
++				 "pci bus timeout, check dma status (tag %u, expected %u)\n",
++				 total_pkt_size, rtwpci->rx_tag);
++			/* follow the hardware instead of waiting on every frame */
++			if (total_pkt_size && total_pkt_size < RX_TAG_MAX)
++				rtwpci->rx_tag = total_pkt_size;
++		}
++	}
++
++	/* read the frame only after its tag */
++	dma_rmb();
+ 
+ 	rtwpci->rx_tag = (rtwpci->rx_tag + 1) % RX_TAG_MAX;
+ }

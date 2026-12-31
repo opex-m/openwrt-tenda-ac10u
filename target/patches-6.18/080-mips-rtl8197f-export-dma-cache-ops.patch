@@ -1,0 +1,19 @@
+Subject: [PATCH] MIPS: export DMA writeback ops for RTL8197F wireless
+
+The GPL rtl8192cd module uses the MIPS dma_cache_wback[_inv] macros.
+Keep the two exports local to this noncoherent platform. MIPS R4K cache
+initialization supplies both operations before any modules are loaded.
+
+--- a/arch/mips/mm/cache.c
++++ b/arch/mips/mm/cache.c
+@@ -79,6 +79,10 @@
+ void (*_dma_cache_wback_inv)(unsigned long start, unsigned long size);
+ void (*_dma_cache_wback)(unsigned long start, unsigned long size);
+ void (*_dma_cache_inv)(unsigned long start, unsigned long size);
++#ifdef CONFIG_MACH_REALTEK_RTL819X
++EXPORT_SYMBOL_GPL(_dma_cache_wback_inv);
++EXPORT_SYMBOL_GPL(_dma_cache_wback);
++#endif
+ 
+ #endif /* CONFIG_DMA_NONCOHERENT */
+ 
