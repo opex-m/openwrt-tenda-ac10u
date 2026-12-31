@@ -2,8 +2,14 @@
 
 [Русская версия](README.ru.md)
 
+Firmware was fully vibe-coded with Claude! Use it at your own risk!
+
 Unofficial OpenWrt snapshot (revision 6e9fd1c, Linux 6.18.36) for the **Tenda AC10U hardware version V1.1** only:
 RTL8197F, 64 MB RAM, 8 MB flash (W25Q64), RTL8822BE for 5 GHz, RTL8367RB switch, boot code v3.4.11B.9 of 2017-07-27.
+You can only check your board number by dissasemblying router and checking writings on the board:
+
+![router-board](images/router-board.jpeg)
+
 The tools refuse to work with other boot code. Use at your own risk; it was developed and tested on one router.
 
 ## What works
@@ -22,12 +28,13 @@ Known limits:
 - LEDs, the WPS button, WireGuard, UPnP and MU-MIMO are not supported.
 - Not tested: PPPoE, USB storage, upgrading from the LuCI page, the reset button, 40 MHz on 2.4 GHz.
 
-## Install from the Tenda upgrade page
+## Easy install: from the Tenda upgrade page
 
-**Only for hardware version V1.1. Read the label on the bottom.** The Tenda page does not check the hardware version: on
+**Only for hardware version V1.1** The Tenda page does not check the hardware version: on
 another AC10U it accepts the file too and the router may stop working. If anything goes wrong, you need a serial adapter.
 Tested on one router with Tenda firmware V15.03.06.51.
 
+**Before flashing, firmware backup is strongly recommended.** You can perform it by logging into the admin panel and then accessing http://192.168.0.1/cgi-bin/DownloadFlash link, DownloadFlash flash backup file will appear in your downloads folder.
 This way does not save a copy of your flash chip. The boot code and calibration stay, but this project cannot bring the
 Tenda firmware back without such a copy. If you want one, use the serial way below.
 
@@ -40,7 +47,11 @@ All Tenda settings are erased.
 
 ## Install over the serial port, with a backup
 
-You need to open the case and connect a **3.3 V** serial adapter to the board (GND, TX, RX; never connect its supply pin),
+You need to open the case and solder pins to uart connector, and then connect it to a **3.3 V** serial adapter to the board:
+
+![uart-connector](images/uart.jpeg) 
+
+(GND, TX, RX; never connect its supply pin),
 and Python 3 with `pip install pyserial`.
 
 1. Connect the PC directly to LAN1. Give it the address `192.168.77.2`, mask `255.255.255.0`. Allow Python in the firewall.
