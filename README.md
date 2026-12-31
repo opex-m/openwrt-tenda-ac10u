@@ -6,11 +6,11 @@ Firmware was fully vibe-coded with Claude! Use it at your own risk!
 
 Unofficial OpenWrt snapshot (revision 6e9fd1c, Linux 6.18.36) for the **Tenda AC10U hardware version V1.1** only:
 RTL8197F, 64 MB RAM, 8 MB flash (W25Q64), RTL8822BE for 5 GHz, RTL8367RB switch, boot code v3.4.11B.9 of 2017-07-27.
-You can only check your board number by dissasemblying router and checking writings on the board:
+You can only check the board version by opening the router and reading the marking on the board:
 
 ![router-board](images/router-board.jpeg)
 
-The tools refuse to work with other boot code. Use at your own risk; it was developed and tested on one router.
+The serial installer refuses to work with other boot code; the Tenda page does not check it. Use at your own risk; it was developed and tested on one router.
 
 ## What works
 
@@ -30,13 +30,16 @@ Known limits:
 
 ## Easy install: from the Tenda upgrade page
 
-**Only for hardware version V1.1** The Tenda page does not check the hardware version: on
+**Only for hardware version V1.1.** The Tenda page does not check the hardware version: on
 another AC10U it accepts the file too and the router may stop working. If anything goes wrong, you need a serial adapter.
 Tested on one router with Tenda firmware V15.03.06.51.
 
-**Before flashing, firmware backup is strongly recommended.** You can perform it by logging into the admin panel and then accessing http://192.168.0.1/cgi-bin/DownloadFlash link, DownloadFlash flash backup file will appear in your downloads folder.
-This way does not save a copy of your flash chip. The boot code and calibration stay, but this project cannot bring the
-Tenda firmware back without such a copy. If you want one, use the serial way below.
+**Before flashing, a firmware backup is strongly recommended.** Log in to the Tenda admin panel and open
+http://192.168.0.1/cgi-bin/DownloadFlash. The backup file `DownloadFlash` will appear in your downloads folder.
+Do not publish this file: it contains the data and passwords of your router.
+
+The installation itself does not save a copy. The boot code and calibration stay, but without a copy this project cannot
+bring the Tenda firmware back. You can also make one over the serial port, see below.
 
 1. Connect the PC to a LAN port by cable and open the Tenda page, usually `http://192.168.0.1`.
 2. *System Settings → Firmware Upgrade → Local Upgrade*, choose `ac10u-v1.1-from-tenda.bin`. Do not use the online upgrade.
@@ -47,12 +50,14 @@ All Tenda settings are erased.
 
 ## Install over the serial port, with a backup
 
-You need to open the case and solder pins to uart connector, and then connect it to a **3.3 V** serial adapter to the board:
+You need to open the case, solder pins to the UART connector and connect a **3.3 V** serial adapter to them:
 
-![uart-connector](images/uart.jpeg) 
+![uart-connector](images/uart.jpeg)
 
-(GND, TX, RX; never connect its supply pin),
-and Python 3 with `pip install pyserial`.
+Connect only GND, RXD and TXD. Leave 3.3V unconnected, even though the photo shows a wire there(I used MAX3232 TTL-to-RS232 converter).
+Adapter TX goes to RXD, adapter RX goes to TXD.
+
+On the PC you need Python 3 with `pip install pyserial`.
 
 1. Connect the PC directly to LAN1. Give it the address `192.168.77.2`, mask `255.255.255.0`. Allow Python in the firewall.
    Close other terminal programs.
