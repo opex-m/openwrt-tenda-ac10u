@@ -30,7 +30,7 @@ if [[ ! -f "$work/.ready-$owrev" ]] && ! grep -q '^OPENWRT TOOLCHAIN READY' "$sr
     runmake download
     touch "$work/.ready-$owrev"
 fi
-ap_stamp=$(sha256sum "$src/adapt.py" "$src"/package/kernel/mac80211/patches/rtl/9*.patch | sha256sum | cut -c1-18)
+ap_stamp=$(sha256sum "$src/adapt.py" "$src"/package/kernel/mac80211/patches/rtl/9*.patch "$src"/package/kernel/rtl8192cd/src/*.c | sha256sum | cut -c1-18)
 if [[ ! -f "$work/.ap-$ap_stamp" ]]; then
     runmake package/kernel/rtl8192cd/clean
     runmake package/kernel/mac80211/clean
@@ -46,6 +46,6 @@ cp "$(ls -t "$bin"/openwrt-*.manifest | head -1)" "$src/logs/packages.txt"
 mipsel-linux-gnu-nm -n "$dir/vmlinux.debug" > "$verify/symbols.txt"
 cp "$dir/linux-6.18.36/.config" "$src/logs/linux.config"
 python3 -B "$src/pack.py" "$verify" "$PWD/staging_dir/host/bin/unsquashfs4"
-cp "$verify/ac10u-openwrt.ram" "$verify/manifest.json" "$verify/ac10u-v1.1-sysupgrade.bin" "$src/out/"
+cp "$verify/ac10u-openwrt.ram" "$verify/manifest.json" "$verify/ac10u-v1.1-sysupgrade.bin" "$verify/ac10u-v1.1-recovery.bin" "$src/out/"
 python3 -B "$src/tenda_web.py" "$src/out/ac10u-v1.1-sysupgrade.bin" "$src/out/ac10u-v1.1-from-tenda.bin"
 echo 'OPENWRT SPI IMAGE BUILT, NOT FLASHED'

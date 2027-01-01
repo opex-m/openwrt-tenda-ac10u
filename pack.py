@@ -196,7 +196,7 @@ def main(folder, unsquashfs):
     vmlinux = read("vmlinux")
     check(b"Linux version 6.18.36" in vmlinux, "kernel release")
     for text in (b"link up, attempt", b"AC10U: SPI flash %s, first 192 KiB always protected",
-                 b"AC10U: radio records and MAC loaded from flash"):
+                 b"AC10U: radio records and MAC loaded from flash", b"AC10U: LED and Wi-Fi button pins set to GPIO"):
         check(text in vmlinux, "stale driver: "+text.decode())
     flash, ram = read("flash.bin"), read("ramtest.bin")
     tree, split, used, data = inspect(flash, vmlinux, syms)
@@ -219,6 +219,14 @@ def main(folder, unsquashfs):
           % (len(flash), 0x30000+split, used//1024, (PART-data)//1024))
     (folder/"ac10u-v1.1-sysupgrade.bin").write_bytes(flash)
 
+    # A wrong layout would let the network recovery overwrite the boot code.
+    rescue = cs6c.recovery(flash, data)
+    check(rescue[split:data+4] == flash[split:data-2]+rescue[data-2:data]+flash[data:data+4], "recovery root filesystem")
+    for name, file in (("flash", flash), ("RAM test", ram), ("recovery", rescue)):
+        check(cs6c.safe(file), f"network recovery would damage the boot code with the {name} image")
+    (folder/"ac10u-v1.1-recovery.bin").write_bytes(rescue)
+    print("Network recovery: every image is written behind the factory data only")
+
     # What the boot code would do, laid out in RAM: kernel loader at 0x80a00000
     # and the whole firmware partition at 0x00e00000.
     body = cs6c.check(ram)
@@ -228,11 +236,13 @@ def main(folder, unsquashfs):
     entry = KSEG0+KERNEL_RAM
     image = loader(len(payload),entry,crc)+payload
     check(len(image) < 0x1800000 and len(image)//512 < 65535, "TFTP size")
+    check(not cs6c.scan(image), "network recovery would write parts of the RAM image")
     (folder/"ac10u-openwrt.ram").write_bytes(image)
     meta = dict(kernel="6.18.36",os="OpenWrt RAM rehearsal",machine="Tenda AC10U V1.1",
         bytes=len(image),sha256=hashlib.sha256(image).hexdigest(),
         payload_crc32=f"{crc:08x}",loader_address=f"{BASE:08X}",
         loader_bytes=HEADER,kernel_load=f"{KSEG0:08X}",kernel_entry=f"{entry:08X}",
+        recovery_image="ac10u-v1.1-recovery.bin",recovery_sha256=hashlib.sha256(rescue).hexdigest(),
         flash_image="ac10u-v1.1-sysupgrade.bin",flash_bytes=len(flash),
         flash_sha256=hashlib.sha256(flash).hexdigest(),uart_baud=115200)
     text=json.dumps(meta,indent=2)+"\n"

@@ -1,0 +1,63 @@
+Keep multicast from stopping all traffic on the RTL8822BE access point.
+
+--- a/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -32,6 +32,13 @@
+ 
+ #define RTW_PCI_RX_TAG_WAIT_US	100
+ 
++static unsigned int rtw_pci_hiq_dropped;
++module_param_named(hiq_dropped, rtw_pci_hiq_dropped, uint, 0444);
++MODULE_PARM_DESC(hiq_dropped, "Multicast frames dropped because their queue was full");
++
++/* of RTK_DEFAULT_TX_DESC_NUM, so this ring never stops the queue */
++#define RTW_PCI_HIQ_MAX		64
++
+ static const u32 rtw_pci_tx_queue_idx_addr[] = {
+ 	[RTW_TX_QUEUE_BK]	= RTK_PCI_TXBD_IDX_BKQ,
+ 	[RTW_TX_QUEUE_BE]	= RTK_PCI_TXBD_IDX_BEQ,
+@@ -947,6 +954,31 @@
+ 	return 0;
+ }
+ 
++/* The chip sends this queue only after a DTIM beacon, about 15 frames a second,
++ * unless the limit is lifted. Lift it while no client sleeps, as the vendor
++ * driver does. A full queue drops the frame: stopping the mac80211 queue would
++ * hold back all unicast traffic until the multicast has drained.
++ */
++static bool rtw_pci_tx_hiq_ready(struct rtw_dev *rtwdev, struct sk_buff *skb)
++{
++	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
++	struct rtw_pci_tx_ring *ring = &rtwpci->tx_rings[RTW_TX_QUEUE_HI0];
++	bool sleepers = IEEE80211_SKB_CB(skb)->flags &
++			IEEE80211_TX_CTL_SEND_AFTER_DTIM;
++	bool ready;
++	u8 val;
++
++	spin_lock_bh(&rtwpci->irq_lock);
++	val = rtw_read8(rtwdev, REG_HIQ_NO_LMT_EN);
++	if (sleepers == !!(val & BIT_HIQ_NO_LMT_EN_ROOT))
++		rtw_write8(rtwdev, REG_HIQ_NO_LMT_EN,
++			   val ^ BIT_HIQ_NO_LMT_EN_ROOT);
++	ready = skb_queue_len(&ring->queue) < RTW_PCI_HIQ_MAX;
++	spin_unlock_bh(&rtwpci->irq_lock);
++
++	return ready;
++}
++
+ static int rtw_pci_tx_write(struct rtw_dev *rtwdev,
+ 			    struct rtw_tx_pkt_info *pkt_info,
+ 			    struct sk_buff *skb)
+@@ -956,6 +988,12 @@
+ 	struct rtw_pci_tx_ring *ring;
+ 	int ret;
+ 
++	if (queue == RTW_TX_QUEUE_HI0 && !rtw_pci_tx_hiq_ready(rtwdev, skb)) {
++		rtw_pci_hiq_dropped++;
++		ieee80211_free_txskb(rtwdev->hw, skb);
++		return 0;
++	}
++
+ 	ret = rtw_pci_tx_write_data(rtwdev, pkt_info, skb, queue);
+ 	if (ret)
+ 		return ret;

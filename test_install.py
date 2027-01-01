@@ -5,13 +5,17 @@ from unittest import TestCase, main
 from unittest.mock import patch
 import gzip
 import hashlib
+import socket
 import struct
 import tempfile
+import threading
 
 import ac10u
 import boot
+import recover
 import restore
 import tenda_web
+from tenda_web import cs6c
 from test_ram import fake_sector
 
 MONITOR = bytes(range(256))*64
@@ -111,6 +115,74 @@ class InstallTests(TestCase):
         with patch("time.monotonic", side_effect=(n*.3 for n in range(1000))):
             self.assertEqual(boot.ask_help(Port(), cmd([bad, None, b"<RealTek>", good]), lambda t: None), good)
             self.assertNotIn(b"HELP", boot.ask_help(Port(), cmd([bad]*4), lambda t: None))
+
+    def flash_image(self, kernel, root=0x20000):
+        """Kernel, root filesystem, overlay marker and metadata as in the sysupgrade file."""
+        image = kernel.ljust(root, b"\0")+b"hsqs"+bytes(12)+b"\x11"*40000
+        end = -(-len(image)//0x10000)*0x10000
+        return image.ljust(end, b"\0")+b"\xde\xad\xc0\xde"+b"metadata", end
+
+    def test_network_recovery_cannot_reach_the_boot_code(self):
+        for size in range(70000, 70016):
+            image, end = self.flash_image(cs6c.wrap(b"k"*size))
+            self.assertTrue(cs6c.safe(image))
+            self.assertTrue(cs6c.safe(tenda_web.wrap(image)))
+            rescue = cs6c.recovery(image, end)
+            self.assertEqual((len(rescue), rescue[end:]), (end+4, b"\xde\xad\xc0\xde"))
+            self.assertEqual(rescue[0x20000:end-2], image[0x20000:end-2])
+            # The boot code tests the sum at every start, also after the settings changed.
+            cs6c.check(rescue[:end]+b"settings", 1 << 24)
+        # The dangerous layout: the root filesystem on the 16 byte grid behind the kernel.
+        body = b"k"*70000
+        kernel = struct.pack(">4s3I", b"cs6c", cs6c.LOAD, cs6c.FLASH, len(body)+2+14)+bytes(14)+body
+        kernel += struct.pack(">H", -cs6c.halfwords(kernel[16:]) & 0xFFFF)
+        self.assertEqual(len(kernel) % 16, 0)
+        image, end = self.flash_image(kernel)
+        self.assertEqual(cs6c.scan(image), [(0, b"cs6c"), (0x20000, b"hsqs")])
+        self.assertFalse(cs6c.safe(image))
+        with self.assertRaisesRegex(ValueError, "no overlay marker"):
+            cs6c.recovery(image, end-0x10000)
+
+    def test_recover_takes_only_the_recovery_image(self):
+        image, end = self.flash_image(cs6c.wrap(b"k"*70000), 0x110000)
+        rescue = cs6c.recovery(image, end)
+        recover.check(rescue)
+        for bad in (image, tenda_web.wrap(image), rescue[:-9], rescue[:0x112000]+b"x"+rescue[0x112001:], rescue+b"more data"):
+            with self.assertRaises(ValueError):
+                recover.check(bad)
+
+    def test_recover_sends_every_byte_and_survives_lost_answers(self):
+        data = bytes(range(256))*20+b"end"
+        got, lost = {}, {3, 11}         # the last block is 11
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(8)
+
+        def serve():
+            while len(got) < 11:
+                packet, peer = server.recvfrom(600)
+                kind, number = struct.unpack_from("!HH", packet)
+                if kind == 2:
+                    self.assertEqual(packet, b"\0\2ac10u-v1.1-recovery.bin\0octet\0")
+                    number = 0
+                else:
+                    got[number] = packet[4:]
+                    if number in lost:
+                        lost.discard(number)
+                        continue
+                server.sendto(struct.pack("!HH", 4, number), peer)
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        sendto = socket.socket.sendto
+
+        class Udp(socket.socket):       # port 69 is not available to a test
+            def sendto(self, packet, peer):
+                return sendto(self, packet, (peer[0], server.getsockname()[1]))
+        with patch.object(recover.socket, "socket", Udp):
+            self.assertFalse(recover.send(data, "127.0.0.1", log=lambda s: None, wait=5))
+        worker.join(5)
+        server.close()
+        self.assertEqual(b"".join(got[n] for n in sorted(got)), data)
 
 
 if __name__ == "__main__":

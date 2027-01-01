@@ -2,7 +2,8 @@
 /*
  * Split the AC10U "firmware" partition. The Tenda boot code starts the image
  * with a 16 byte big-endian header: "cs6c", load address, flash address, length.
- * The squashfs follows at the next 64 KiB boundary.
+ * The squashfs follows at the next 64 KiB boundary. In the image for the network
+ * recovery the length covers the squashfs too, so it has to be searched there.
  */
 #include <linux/init.h>
 #include <linux/mtd/mtd.h>
@@ -37,8 +38,15 @@ static int ac10u_split_parse(struct mtd_info *master,
 		return -EINVAL;
 	off = ALIGN(sizeof(hdr) + len, AC10U_BLOCK);
 	ret = mtd_check_rootfs_magic(master, off, &type);
-	if (ret)
-		return ret;
+	if (ret) {
+		size_t end = off;
+
+		for (off = AC10U_BLOCK; ret && off < end; off += AC10U_BLOCK)
+			ret = mtd_check_rootfs_magic(master, off, &type);
+		if (ret)
+			return ret;
+		off -= AC10U_BLOCK;
+	}
 
 	parts = kcalloc(2, sizeof(*parts), GFP_KERNEL);
 	if (!parts)

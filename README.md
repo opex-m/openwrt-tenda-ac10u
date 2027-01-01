@@ -17,21 +17,24 @@ The serial installer refuses to work with other boot code; the Tenda page does n
 | | |
 |---|---|
 | 5 GHz | Wi-Fi 5, 2x2, 80 MHz, WPA2/WPA3 |
-| 2.4 GHz | Wi-Fi 4 |
+| 2.4 GHz | Wi-Fi 4, WPA2/WPA3 |
 | Ethernet | 1 Gbit/s WAN and 3 LAN ports, hardware NAT for IPv4 (off by default) |
 | Software | LuCI (English, Russian), firewall, SSH, PPPoE, IPv6, USB storage (FAT) |
+| Case | SYS and WIFI LEDs, Wi-Fi button, reset button for network recovery |
 
 Known limits:
 
 - No package manager. About 500 KB are left for settings.
 - Channels that need radar detection (DFS) cannot be used for an access point.
-- LEDs, the WPS button, WireGuard, UPnP and MU-MIMO are not supported.
-- Not tested: PPPoE, USB storage, upgrading from the LuCI page, the reset button, 40 MHz on 2.4 GHz.
+- WPS, WireGuard, UPnP and MU-MIMO are not supported.
+- WPA3 on 2.4 GHz was tested with one phone and one PC only.
+- Not tested: PPPoE, the reset button while OpenWrt is running.
+- 40 MHz on 2.4 GHz was not tested. Even if you select it, the router stays at 20 MHz when other networks are in the way.
 
 ## Easy install: from the Tenda upgrade page
 
 **Only for hardware version V1.1.** The Tenda page does not check the hardware version: on
-another AC10U it accepts the file too and the router may stop working. If anything goes wrong, you need a serial adapter.
+another AC10U it accepts the file too and the router may stop working. If anything goes wrong, you may need a serial adapter.
 Tested on one router with Tenda firmware V15.03.06.51.
 
 **Before flashing, a firmware backup is strongly recommended.** Log in to the Tenda admin panel and open
@@ -54,7 +57,7 @@ You need to open the case, solder pins to the UART connector and connect a **3.3
 
 ![uart-connector](images/uart.jpeg)
 
-Connect only GND, RXD and TXD. Leave 3.3V unconnected, even though the photo shows a wire there(I used MAX3232 TTL-to-RS232 converter).
+Connect only GND, RXD and TXD. Leave 3.3V unconnected, even though the photo shows a wire there (I used a MAX3232 TTL-to-RS232 converter).
 Adapter TX goes to RXD, adapter RX goes to TXD.
 
 On the PC you need Python 3 with `pip install pyserial`.
@@ -85,11 +88,39 @@ The boot code and factory data (first 192 KB) are never written, so a failed wri
 Open `http://192.168.77.1`, user `root`, no password. **Set a password first.** Wi-Fi is off: choose your country, set a
 Wi-Fi password, then enable the radios. Allowed channels and power follow the country you choose.
 
+The WIFI LED is lit while at least one Wi-Fi network is running. The Wi-Fi button on the case turns both radios off or on:
+hold it for 3 to 4 seconds. The choice is kept after a restart.
+
 To use hardware NAT: *Network → Firewall → Routing/NAT Offloading → Flow offloading type → Hardware flow offloading*.
 
 ## Upgrade
 
-Copy the image to `/tmp` on the router and run `sysupgrade -v /tmp/ac10u-v1.1-sysupgrade.bin`. Settings are kept.
+The easiest way is the LuCI interface: *System → Backup / Flash Firmware → Flash new firmware image*, choose
+`ac10u-v1.1-sysupgrade.bin` and keep the settings.
+
+Or use the command line: copy the image to `/tmp` on the router and run
+`sysupgrade -v /tmp/ac10u-v1.1-sysupgrade.bin`. Settings are kept.
+
+Upgrade from version 1.0.0. In that version a 2.4 GHz network with WPA3 or WPA2/WPA3 does not start, and 5 GHz can stop
+passing traffic for minutes when there is a lot of multicast in the network.
+
+## Recovery without a serial adapter
+
+If OpenWrt does not start any more, the boot code of the router can still receive a file over the cable. **All settings are erased.**
+
+**Use only `ac10u-v1.1-recovery.bin` from this project, version 1.0.1 or newer.** The sysupgrade file leaves the router unable
+to start this way, and a file with an unsuitable layout can erase the boot code. After that only a flash programmer helps.
+
+1. Unpack `ac10u-installer.zip`. You need Python 3, nothing else.
+2. Connect the PC to LAN1 by cable and give it the address `192.168.1.100`, mask `255.255.255.0`. Switch the Wi-Fi of the PC off:
+   home networks often use the same addresses. Allow Python in the firewall.
+3. Switch the router off. Hold the **reset** button, switch the router on and keep the button pressed for 10 seconds.
+4. Run `python recover.py` in the unpacked folder. It checks the file and sends it.
+5. **Do not remove power for three minutes.** The router writes the file and restarts by itself.
+6. Let the PC get its address automatically and open `http://192.168.77.1`.
+
+The recovery was done on a real router, with one difference: its address was changed over the serial port, because
+`192.168.1.x` was in use on the PC. After a recovery the router starts a little slower until the next `sysupgrade`.
 
 ## Beamforming on 5 GHz
 

@@ -7,7 +7,14 @@
     #address-cells = <1>;
     #size-cells = <1>;
 
-    aliases { ethernet0 = &eth0; serial0 = &uart1; };
+    aliases {
+        ethernet0 = &eth0;
+        serial0 = &uart1;
+        led-boot = &led_sys;
+        led-failsafe = &led_sys;
+        led-running = &led_sys;
+        led-upgrade = &led_sys;
+    };
     chosen {
         stdout-path = "serial0:115200n8";
         bootargs = "earlycon console=ttyS0,115200n8 loglevel=7 panic=5";
@@ -154,6 +161,19 @@
             gpios = <&gpio2 22 1>;
             debounce-interval = <60>;
         };
+        /* "wifi btn" of the stock kernel, GPIO 56. KEY_RFKILL. */
+        wifi {
+            label = "wifi";
+            linux,code = <0xf7>;
+            gpios = <&gpio2 24 1>;
+            debounce-interval = <60>;
+        };
+    };
+    /* GPIO 57 and 33, active low. ac10u-pins.c sets the pin multiplexer. */
+    leds {
+        compatible = "gpio-leds";
+        led_sys: sys { label = "sys"; gpios = <&gpio2 25 1>; };
+        wifi { label = "wifi"; gpios = <&gpio2 1 1>; linux,default-trigger = "wifi-on"; };
     };
     switch {
         compatible = "realtek,rtl8365mb";

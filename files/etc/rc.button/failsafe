@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Only the reset button may start the failsafe mode, not the Wi-Fi button.
+[ "${BUTTON}" = "reset" ] && [ "${TYPE}" != "switch" ] && echo "${BUTTON}" > /tmp/failsafe_button
+
+return 0

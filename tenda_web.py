@@ -13,6 +13,9 @@ import struct
 import sys
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent/"target/image"))
+import cs6c
+
 KERNELFS = 0x7B0000
 PRODUCT = 0x00030028
 
@@ -28,7 +31,10 @@ def wrap(image):
     struct.pack_into(">I", header, 24, zlib.crc32(image))
     header[32] = 2
     struct.pack_into(">I", header, 36, PRODUCT)
-    return bytes(header)+image
+    data = bytes(header)+image
+    if not cs6c.safe(data):
+        raise ValueError("network recovery would damage the boot code with this file")
+    return data
 
 
 def stock_check(data):

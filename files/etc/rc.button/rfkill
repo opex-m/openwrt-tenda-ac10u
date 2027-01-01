@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Wi-Fi button of the AC10U: hold it for 2 to 9 seconds to turn both radios off or on.
+# Shorter presses are ignored, so electrical noise cannot switch Wi-Fi off.
+[ "${ACTION}" = "released" ] && [ "${SEEN:-0}" -ge 2 ] && [ "${SEEN}" -le 9 ] || return 0
+
+. /lib/functions.sh
+
+rfkill_state=0
+
+wifi_rfkill_set() {
+	uci set wireless.$1.disabled=$rfkill_state
+}
+
+wifi_rfkill_check() {
+	local disabled
+	config_get disabled $1 disabled
+	[ "$disabled" = "1" ] || rfkill_state=1
+}
+
+config_load wireless
+config_foreach wifi_rfkill_check wifi-device
+config_foreach wifi_rfkill_set wifi-device
+uci commit wireless
+logger -t button "Wi-Fi $([ "$rfkill_state" = 1 ] && echo off || echo on)"
+wifi up
+
+return 0

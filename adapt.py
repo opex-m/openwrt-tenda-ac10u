@@ -17,6 +17,14 @@ for rel in ("Makefile", "src/Makefile"):
     # '&>' in the vendor check is a background job under Debian's /bin/sh.
     new = new.replace(b"&> /dev/null", b">/dev/null 2>&1")
     assert b"CONFIG_SOC_EXT_PA" in new and b"CONFIG_SOC_EXT_LNA" in new
+    # Protected management frames (802.11w), required by WPA3. The port leaves them out,
+    # then hostapd cannot set the group management key and stops the network.
+    # DIRECT_HAPD_RSN_IE: announce the RSN element of hostapd. The driver otherwise writes its
+    # own one, and WPA3 clients leave when the handshake does not repeat what was announced.
+    old, add = ((b" -Wno-error\n", b" -DCONFIG_RTL_11W_SUPPORT -DDIRECT_HAPD_RSN_IE -Wno-error\n") if rel.startswith("src") else
+                (b"\t\tCONFIG_BAND_2G_ON_WLAN0=y \\\n", b"\t\tCONFIG_BAND_2G_ON_WLAN0=y \\\n\t\tCONFIG_RTL_11W_SUPPORT=y \\\n"))
+    assert new.count(old) == 1, f"{rel}: no place for 802.11w"
+    new = new.replace(old, add)
     if new != name.read_bytes():
         name.write_bytes(new)
 
@@ -38,7 +46,10 @@ driver=driver.replace(b'MODULE_LICENSE("GPL");',
     b'MODULE_LICENSE("GPL");\nMODULE_DESCRIPTION("RTL8197F integrated 2.4 GHz radio");')
 if driver_name.read_bytes() != driver:
     driver_name.write_bytes(driver)
-print("Integrated 8197F selected: RFE5, external PA + LNA")
+sha = rtl / "src/sha256.c"
+if not sha.exists() or sha.read_bytes() != (source / sha).read_bytes():
+    sha.write_bytes((source / sha).read_bytes())
+print("Integrated 8197F selected: RFE5, external PA + LNA, 802.11w")
 
 def patch_driver(rel, edits):
     data = (ref / rtl / rel).read_bytes()
@@ -48,6 +59,12 @@ def patch_driver(rel, edits):
     if (rtl / rel).read_bytes() != data:
         (rtl / rel).write_bytes(data)
 
+patch_driver("src/8192cd_aes.c", [
+(b"#if defined(CONFIG_IEEE80211W) || defined(CONFIG_IEEE80211R)\n", b"#if 0\t/* CMAC: see sha256.c */\n"),
+(b"\tprintk(\"frag2_len=%d\\n\",frag2_len);\n", b""),
+# hostapd alternates between keys 4 and 5 when it renews them.
+(b"\tBIP_data[offset++] = 0x04; // Key ID\n", b"\tBIP_data[offset++] = priv->pmib->dot11IGTKTable.keyid;\n"),
+])
 # The port assumes a 25 MHz crystal and package 97FS (ipTIME A2004MU). The stock
 # AC10U driver reads both from the SoC. A wrong reference selection in
 # AFE_CTRL5.REF_SEL moves the synthesizer out of the 2.4 GHz band.
@@ -76,7 +93,16 @@ patch_driver("src/8192cd_hw.c", [
 \t\todm_cmn_info_init(ODMPTR, ODM_CMNINFO_PACKAGE_TYPE, pkg);
 """),
 ])
+# WPA3 clients choose key management 8 (SAE) or the newer 24 (SAE-EXT-KEY). The driver knows
+# only 8 and refuses the association with 24, although hostapd handles both by itself.
+patch_driver("src/8192cd_psk_hapd.c", [
+(b"\t\tif(pDot11RSNIESuite->Type == DOT11_AuthKeyType_SAE)", b"\t\tif (pDot11RSNIESuite->Type == DOT11_AuthKeyType_SAE || pDot11RSNIESuite->Type == 24)"),
+(b"\t\t\t\t&& pDot11RSNIESuite->Type != DOT11_AuthKeyType_SAE\n\t\t) {",
+ b"\t\t\t\t&& pDot11RSNIESuite->Type != DOT11_AuthKeyType_SAE && pDot11RSNIESuite->Type != 24\n\t\t) {"),
+])
 patch_driver("src/8192cd_sme.c", [
+(b"\tif( p != NULL && *(p+_ASOCREQ_RSN_AKM_type_IE_OFFSET_) == DOT11_AuthKeyType_SAE){",
+ b"\tif (p && (p[_ASOCREQ_RSN_AKM_type_IE_OFFSET_] == DOT11_AuthKeyType_SAE || p[_ASOCREQ_RSN_AKM_type_IE_OFFSET_] == 24)) {"),
 (b"""void rtl8192cd_1sec_timer(unsigned long task_priv)
 {
 \tstruct rtl8192cd_priv *priv = (struct rtl8192cd_priv *)task_priv;
@@ -116,7 +142,22 @@ def between(data, start, end):
     return data[data.index(start):data.index(end)]
 
 cfg = (ref / rtl / "src/8192cd_cfg80211.c").read_bytes()
+# A client that returns with a cached key (PMKID) never got an answer: the driver waits for one
+# from hostapd, which does not send it through nl80211. The first call of hostapd for this client
+# tells its decision: it sets the station up, or it removes it because the key is not known any more.
+# Status 53 (invalid PMKID) makes the client log in again at once, for example after a restart.
+answer = b"""\tif (pstat->has_pmkid) {
+\t\tpstat->has_pmkid = 0;
+\t\tissue_asocrsp(priv, %s, pstat,
+\t\t\t      pstat->assoc_type == WIFI_ASSOCREQ ? WIFI_ASSOCRSP : WIFI_REASSOCRSP, 0);
+\t}
+"""
 patch_driver("src/8192cd_cfg80211.c", [
+(b"\tpstat->in_cfg80211_del_station = 1;\n\n\t// If station fallbacks", answer % b"53" + b"\tpstat->in_cfg80211_del_station = 1;\n\n\t// If station fallbacks"),
+(b"\tif(pstat == NULL)\n\t\tgoto realtek_cfg80211_change_station_end;\n", b"\tif(pstat == NULL)\n\t\tgoto realtek_cfg80211_change_station_end;\n" + answer % b"_STATS_SUCCESSFUL_"),
+(b"""_RSNX_IE_, &len, beacon->tail_len);
+\t\tif(p) {""", b"""_RSNX_IE_, &len, beacon->tail_len);
+\t\tif (p && len + 2 <= sizeof(priv->rsn_xe)) {"""),
 # The driver counted scans to guess whether hostapd wanted automatic channel
 # selection. The neighbour scan before 40 MHz operation looked the same, so the
 # configured channel was replaced. hostapd has already chosen the channel here,
@@ -212,7 +253,7 @@ enum rt_status"""
 patch_driver("src/WlanHAL/RTL88XX/Hal88XXPhyCfg.c", [(head + ofdm, helper + new_ofdm), (cck, new_cck)])
 print("Integrated 8197F: power follows the country limit and the user setting")
 patches = ("900-rtw88-8822b-add-rtl8197f-calibration.patch", "902-rtw88-8822b-ac10u-regulatory-power.patch", "903-rtw88-8822b-pcie-batching.patch", "904-rtw88-pci-wait-for-rx-tag.patch", "905-rtw88-8822b-ap-beamforming.patch", "906-rtw88-limit-queue-memory-and-irq-priority.patch",
-           "907-rtw88-8822b-beamforming-two-antennas.patch")
+           "907-rtw88-8822b-beamforming-two-antennas.patch", "908-rtw88-pci-multicast-must-not-stop-traffic.patch")
 # An experiment patch from an earlier build must not get into the image.
 for stale in Path("package/kernel/mac80211/patches/rtl").glob("999-*.patch"):
     stale.unlink()

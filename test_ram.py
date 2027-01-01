@@ -77,7 +77,8 @@ class Tests(unittest.TestCase):
     def test_header(self):
         for n in (2,3,4096,65535):
             image=pack.cs6c.wrap(bytes((i*7+n)&255 for i in range(n)))
-            self.assertEqual(len(pack.cs6c.check(image+b'tail')),n+n%2)
+            # Padded so that the next file part is off the 16 byte grid of the boot code.
+            self.assertEqual((len(image)%16,len(pack.cs6c.check(image+b'tail'))),(8,n+(6-n)%16))
             bad=bytearray(image); bad[17]^=1
             with self.assertRaisesRegex(ValueError,'checksum'):
                 pack.cs6c.check(bytes(bad))
